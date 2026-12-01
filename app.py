@@ -132,4 +132,102 @@ with st.spinner("A processar modelos quantílicos e métricas de risco..."):
     df_raw = load_btc_data()
     df_model = calculate_models(df_raw, future_days=365)
 
-latest = df_
+latest = df_model.dropna(subset=['Close']).iloc[-1]
+risk_now = latest['Risk']
+bmsb_low = min(latest['SMA_20W'], latest['EMA_21W'])
+bmsb_high = max(latest['SMA_20W'], latest['EMA_21W'])
+trend_status = "Acima da BMSB (Bullish)" if latest['Close'] > bmsb_high else ("Dentro da BMSB (Teste)" if latest['Close'] >= bmsb_low else "Abaixo da BMSB (Bearish)")
+
+# Cabeçalho e Cartões de Métricas
+st.markdown("### Bitcoin Cycle Navigation: Asymmetric Quantile Fan, Risk & BMSB")
+
+col1, col2, col3, col4 = st.columns(4)
+col1.metric("Preço Atual BTC", f"${latest['Close']:,.0f}", trend_status)
+col2.metric("Métrica de Risco (0-1)", f"{risk_now:.3f}", get_risk_zone(risk_now))
+col3.metric("Bull Market Support Band", f"${bmsb_low:,.0f} - ${bmsb_high:,.0f}", "20W SMA / 21W EMA")
+col4.metric("Range Estrutural (Q1 - Q99)", f"${latest['Q1']:,.0f} - ${latest['Q99']:,.0f}", f"Mediana Q50: ${latest['Q50']:,.0f}")
+
+# Controlos de Visualização
+ctrl1, ctrl2 = st.columns([2, 1])
+with ctrl1:
+    timeframe = st.radio(
+        "Janela Temporal:", 
+        ["Últimos 18 Meses + Projeção", "Desde 2017", "Histórico Completo (2010+)"], 
+        horizontal=True
+    )
+with ctrl2:
+    show_bmsb = st.checkbox("Mostrar Bull Market Support Band (20W/21W)", value=True)
+
+if timeframe == "Últimos 18 Meses + Projeção":
+    plot_df = df_model[df_model['Date'] >= (pd.Timestamp.now() - pd.DateOffset(months=18))]
+elif timeframe == "Desde 2017":
+    plot_df = df_model[df_model['Date'] >= '2017-01-01']
+else:
+    plot_df = df_model
+
+# Criar Subplots (Gráfico Principal em cima + Gráfico de Risco em baixo)
+fig = make_subplots(
+    rows=2, cols=1, 
+    shared_xaxes=True, 
+    vertical_spacing=0.05, 
+    row_heights=[0.75, 0.25],
+    subplot_titles=("Asymmetric Quantile Regression Fan & Price", "Métrica de Risco Dinâmica (0.0 - 1.0)")
+)
+
+# --- PAINEL 1: LEQUE QUANTÍLICO E PREÇO ---
+# Bandas superiores
+fig.add_trace(go.Scatter(x=plot_df['Date'], y=plot_df['Q99'], name='Q99 (99th)', line=dict(color='#ff4d4d', width=1.2)), row=1, col=1)
+fig.add_trace(go.Scatter(x=plot_df['Date'], y=plot_df['Q95'], name='Q95 (95th)', line=dict(color='#ff8080', width=1), fill='tonexty', fillcolor='rgba(255, 77, 77, 0.14)'), row=1, col=1)
+fig.add_trace(go.Scatter(x=plot_df['Date'], y=plot_df['Q75'], name='Q75 (75th)', line=dict(color='#aaaaaa', width=0.8), fill='tonexty', fillcolor='rgba(255, 128, 128, 0.06)'), row=1, col=1)
+
+# Mediana
+fig.add_trace(go.Scatter(x=plot_df['Date'], y=plot_df['Q50'], name='Q50 (Median)', line=dict(color='#ffffff', width=1.2)), row=1, col=1)
+
+# Bandas inferiores
+fig.add_trace(go.Scatter(x=plot_df['Date'], y=plot_df['Q25'], name='Q25 (25th)', line=dict(color='#99e699', width=0.8)), row=1, col=1)
+fig.add_trace(go.Scatter(x=plot_df['Date'], y=plot_df['Q10'], name='Q10 (10th)', line=dict(color='#4dff88', width=1), fill='tonexty', fillcolor='rgba(77, 255, 136, 0.06)'), row=1, col=1)
+fig.add_trace(go.Scatter(x=plot_df['Date'], y=plot_df['Q1'], name='Q1 (1st)', line=dict(color='#00cc44', width=1.2), fill='tonexty', fillcolor='rgba(77, 255, 136, 0.14)'), row=1, col=1)
+
+# Tail Risk Wicks
+wicks = [
+    ('Wick_Nov22', 'Q1 - 7.35% (Nov 22)', '#ffd11a'),
+    ('Wick_Mar20', 'Q1 - 17.4% (Mar 20)', '#ffaa00'),
+    ('Wick_Aug15', 'Q1 - 22.6% (Aug 15)', '#ff8000'),
+    ('Wick_Aug10', 'Q1 - 34.6% (Aug 10)', '#cc5200')
+]
+for col, label, color in wicks:
+    fig.add_trace(go.Scatter(x=plot_df['Date'], y=plot_df[col], name=label, line=dict(color=color, width=0.9, dash='dash'), visible='legendonly'), row=1, col=1)
+
+# Bull Market Support Band (20W SMA + 21W EMA)
+if show_bmsb:
+    fig.add_trace(go.Scatter(x=plot_df['Date'], y=plot_df['SMA_20W'], name='20W SMA (BMSB)', line=dict(color='#ff3333', width=1.5)), row=1, col=1)
+    fig.add_trace(go.Scatter(x=plot_df['Date'], y=plot_df['EMA_21W'], name='21W EMA (BMSB)', line=dict(color='#33cc33', width=1.5), fill='tonexty', fillcolor='rgba(255, 200, 0, 0.18)'), row=1, col=1)
+
+# Preço do Bitcoin
+fig.add_trace(go.Scatter(x=plot_df['Date'], y=plot_df['Close'], name='Bitcoin Price', line=dict(color='#5c9aff', width=2)), row=1, col=1)
+
+# --- PAINEL 2: MÉTRICA DE RISCO (0 a 1) ---
+fig.add_trace(go.Scatter(x=plot_df['Date'], y=plot_df['Risk'], name='Risk Metric', line=dict(color='#00d4ff', width=1.8)), row=2, col=1)
+
+# Zonas horizontais de referência no gráfico de risco
+fig.add_hrect(y0=0.0, y1=0.30, fillcolor="rgba(0, 255, 100, 0.12)", line_width=0, row=2, col=1)
+fig.add_hrect(y0=0.70, y1=1.0, fillcolor="rgba(255, 50, 50, 0.12)", line_width=0, row=2, col=1)
+fig.add_hline(y=0.30, line_dash="dot", line_color="#00cc44", line_width=1, row=2, col=1)
+fig.add_hline(y=0.70, line_dash="dot", line_color="#ff4d4d", line_width=1, row=2, col=1)
+
+# Layout Geral
+fig.update_layout(
+    template="plotly_dark",
+    paper_bgcolor="#0b0e11",
+    plot_bgcolor="#0b0e11",
+    height=820,
+    hovermode="x unified",
+    legend=dict(orientation="h", yanchor="bottom", y=-0.18, xanchor="center", x=0.5),
+    margin=dict(l=20, r=20, t=40, b=20)
+)
+
+fig.update_yaxes(type="log", title_text="Preço ($)", gridcolor='#1e2229', tickprefix="$", row=1, col=1)
+fig.update_yaxes(range=[0, 1], title_text="Risco (0-1)", gridcolor='#1e2229', tickvals=[0, 0.2, 0.3, 0.5, 0.7, 0.8, 1.0], row=2, col=1)
+fig.update_xaxes(gridcolor='#1e2229')
+
+st.plotly_chart(fig, use_container_width=True)
