@@ -3,22 +3,24 @@ import pandas as pd
 import numpy as np
 import statsmodels.formula.api as smf
 import plotly.graph_objects as go
+from plotly.subplots import make_subplots
 import yfinance as yf
 import requests
 
 # Configuração da página
-st.set_page_config(page_title="BTC Asymmetric Quantile Fan", layout="wide", initial_sidebar_state="collapsed")
+st.set_page_config(page_title="BTC Cycle Navigation Dashboard", layout="wide", initial_sidebar_state="collapsed")
 
-# Estilo Dark Mode limpo
+# Estilo Dark Mode
 st.markdown("""
     <style>
     .stApp { background-color: #0b0e11; color: #e0e0e0; }
+    div[data-testid="stMetricValue"] { font-size: 1.6rem; }
     </style>
 """, unsafe_allow_html=True)
 
-@st.cache_data(ttl=3600)  # Atualiza os dados a cada 1 hora
+@st.cache_data(ttl=3600)
 def load_btc_data():
-    # 1. Histórico antigo (2010-2014) via Blockchain.info API (gratuita e sem chave)
+    # 1. Histórico antigo (2010-2014) via Blockchain.info
     url = "https://api.blockchain.info/charts/market-price?timespan=all&format=json&sampled=false"
     resp = requests.get(url).json()
     df_old = pd.DataFrame(resp['values'])
@@ -26,28 +28,36 @@ def load_btc_data():
     df_old = df_old[['Date', 'y']].rename(columns={'y': 'Close'})
     df_old = df_old[df_old['Close'] > 0]
 
-    # 2. Dados recentes até ao minuto atual via Yahoo Finance
+    # 2. Dados recentes até hoje via Yahoo Finance
     btc_yf = yf.download("BTC-USD", start="2014-09-17", progress=False)
     if isinstance(btc_yf.columns, pd.MultiIndex):
         btc_yf.columns = btc_yf.columns.get_level_values(0)
     df_new = btc_yf[['Close']].reset_index()
     df_new['Date'] = pd.to_datetime(df_new['Date']).dt.tz_localize(None).dt.normalize()
 
-    # Juntar os dois datasets sem duplicados
+    # Unir datasets
     df = pd.concat([df_old[df_old['Date'] < '2014-09-17'], df_new]).drop_duplicates(subset=['Date']).sort_values('Date')
     df = df.dropna().reset_index(drop=True)
     
-    # Dias desde o início (t) e transformações logarítmicas
+    # Variáveis logarítmicas
     df['days'] = (df['Date'] - df['Date'].min()).dt.days + 1
     df['log_t'] = np.log(df['days'])
     df['log_p'] = np.log(df['Close'])
+    
+    # Médias Móveis (em dias aproximados para série diária contínua)
+    # 20W SMA = 140 dias | 21W EMA = 147 dias | 200D SMA = 200 dias | 200W SMA = 1400 dias
+    df['SMA_20W'] = df['Close'].rolling(window=140).mean()
+    df['EMA_21W'] = df['Close'].ewm(span=147, adjust=False).mean()
+    df['SMA_200D'] = df['Close'].rolling(window=200).mean()
+    df['SMA_200W'] = df['Close'].rolling(window=1400, min_periods=200).mean()
+    
     return df
 
 @st.cache_data(ttl=3600)
-def calculate_quantiles(df, future_days=365):
+def calculate_models(df, future_days=365):
     quantiles = [0.01, 0.10, 0.25, 0.50, 0.75, 0.95, 0.99]
     
-    # Criar dataframe estendido para projetar o leque no futuro
+    # Estender datas para projeção futura
     last_date = df['Date'].max()
     last_day_num = df['days'].max()
     
@@ -58,9 +68,12 @@ def calculate_quantiles(df, future_days=365):
     })
     df_future['log_t'] = np.log(df_future['days'])
     
-    df_all = pd.concat([df[['Date', 'Close', 'days', 'log_t']], df_future], ignore_index=True)
+    df_all = pd.concat([
+        df[['Date', 'Close', 'days', 'log_t', 'log_p', 'SMA_20W', 'EMA_21W', 'SMA_200D', 'SMA_200W']], 
+        df_future
+    ], ignore_index=True)
     
-    # Ajustar Regressão Quantílica Quadrática para cada percentil
+    # Regressão Quantílica Quadrática
     preds = {}
     for q in quantiles:
         mod = smf.quantreg('log_p ~ log_t + I(log_t**2)', df)
@@ -69,84 +82,54 @@ def calculate_quantiles(df, future_days=365):
         
     pred_df = pd.DataFrame(preds)
     
-    # Reordenação dos Quantis (Rearranged Quantile Estimates) para evitar cruzamento de linhas
+    # Reordenação dos Quantis (Rearranged Quantile Estimates)
     sorted_vals = np.sort(pred_df.values, axis=1)
     for i, q in enumerate(quantiles):
         df_all[f'Q{int(q*100)}'] = np.exp(sorted_vals[:, i])
         
-    # Calcular as 4 linhas de Tail Risk (pavios históricos abaixo de Q1)
+    # Linhas de Tail Risk (pavios históricos abaixo de Q1)
     df_all['Wick_Nov22'] = df_all['Q1'] * (1 - 0.0735)
     df_all['Wick_Mar20'] = df_all['Q1'] * (1 - 0.1740)
     df_all['Wick_Aug15'] = df_all['Q1'] * (1 - 0.2260)
     df_all['Wick_Aug10'] = df_all['Q1'] * (1 - 0.3460)
     
+    # --- CÁLCULO DA MÉTRICA DE RISCO (0.0 a 1.0) ---
+    # 1. Posição logarítmica normalizada entre Q1 e Q99 (peso 50%)
+    log_q1 = np.log(df_all['Q1'])
+    log_q99 = np.log(df_all['Q99'])
+    r_quantile = (df_all['log_p'] - log_q1) / (log_q99 - log_q1)
+    
+    # 2. Extensão logarítmica face à 200W SMA (peso 30%)
+    # Rácio histórico log(Close/200W_SMA) varia tipicamente entre -0.3 (fundo) e +1.6 (topo)
+    log_200w = np.log(df_all['Close'] / df_all['SMA_200W'])
+    r_200w = (log_200w - (-0.25)) / (1.55 - (-0.25))
+    
+    # 3. Mayer Multiple normalizado (Close / 200D SMA) (peso 20%)
+    # Varia tipicamente entre 0.5 (fundo) e 2.6 (topo)
+    mayer = df_all['Close'] / df_all['SMA_200D']
+    r_mayer = (mayer - 0.55) / (2.50 - 0.55)
+    
+    # Combinar e limitar estritamente entre 0.0 e 1.0
+    raw_risk = 0.50 * r_quantile + 0.30 * r_200w + 0.20 * r_mayer
+    df_all['Risk'] = np.clip(raw_risk, 0.0, 1.0)
+    
     return df_all
 
-# Carregar e calcular
-with st.spinner("A calcular modelos quantílicos do Bitcoin..."):
+def get_risk_zone(risk_val):
+    if risk_val < 0.20:
+        return "🟢 Acumulação Agressiva (< 0.20)"
+    elif risk_val < 0.35:
+        return "🟢 Zona de Compra / DCA (0.20 - 0.35)"
+    elif risk_val < 0.65:
+        return "⚪ Zona Neutra / Hold (0.35 - 0.65)"
+    elif risk_val < 0.80:
+        return "🟠 Início de Realização (0.65 - 0.80)"
+    else:
+        return "🔴 Euforia / Venda Forte (> 0.80)"
+
+# Executar cálculos
+with st.spinner("A processar modelos quantílicos e métricas de risco..."):
     df_raw = load_btc_data()
-    df_model = calculate_quantiles(df_raw, future_days=365)
+    df_model = calculate_models(df_raw, future_days=365)
 
-# Métricas atuais no topo (estilo o cabeçalho da imagem)
-latest = df_model.dropna(subset=['Close']).iloc[-1]
-st.markdown(f"### Bitcoin Asymmetric Quantile Regression Fan")
-st.caption(
-    f"**Latest BTC:** ${latest['Close']:,.2f} | "
-    f"**Q1:** ${latest['Q1']:,.2f} | "
-    f"**Q50 (Median):** ${latest['Q50']:,.2f} | "
-    f"**Q99:** ${latest['Q99']:,.2f}"
-)
-
-# Seletor de janela temporal
-timeframe = st.radio("Janela de visualização:", ["Últimos 18 Meses + Projeção", "Desde 2017", "Histórico Completo (2010+)"], horizontal=True)
-
-if timeframe == "Últimos 18 Meses + Projeção":
-    plot_df = df_model[df_model['Date'] >= (pd.Timestamp.now() - pd.DateOffset(months=18))]
-elif timeframe == "Desde 2017":
-    plot_df = df_model[df_model['Date'] >= '2017-01-01']
-else:
-    plot_df = df_model
-
-# Construir o gráfico Plotly
-fig = go.Figure()
-
-# Bandas superiores (Vermelho/Rosa translúcido)
-fig.add_trace(go.Scatter(x=plot_df['Date'], y=plot_df['Q99'], name='99th percentile', line=dict(color='#ff4d4d', width=1.5)))
-fig.add_trace(go.Scatter(x=plot_df['Date'], y=plot_df['Q95'], name='95th percentile', line=dict(color='#ff8080', width=1.2), fill='tonexty', fillcolor='rgba(255, 77, 77, 0.15)'))
-fig.add_trace(go.Scatter(x=plot_df['Date'], y=plot_df['Q75'], name='75th percentile', line=dict(color='#cccccc', width=1), fill='tonexty', fillcolor='rgba(255, 128, 128, 0.08)'))
-
-# Mediana
-fig.add_trace(go.Scatter(x=plot_df['Date'], y=plot_df['Q50'], name='Median (50th)', line=dict(color='#ffffff', width=1.5)))
-
-# Bandas inferiores (Verde translúcido)
-fig.add_trace(go.Scatter(x=plot_df['Date'], y=plot_df['Q25'], name='25th percentile', line=dict(color='#99e699', width=1)))
-fig.add_trace(go.Scatter(x=plot_df['Date'], y=plot_df['Q10'], name='10th percentile', line=dict(color='#4dff88', width=1.2), fill='tonexty', fillcolor='rgba(77, 255, 136, 0.08)'))
-fig.add_trace(go.Scatter(x=plot_df['Date'], y=plot_df['Q1'], name='1st percentile (Q1)', line=dict(color='#00cc44', width=1.5), fill='tonexty', fillcolor='rgba(77, 255, 136, 0.15)'))
-
-# Linhas tracejadas de Tail Risk (Amarelo/Laranja)
-wicks = [
-    ('Wick_Nov22', 'Q1 - 7.35% (Nov 2022 wick)', '#ffd11a'),
-    ('Wick_Mar20', 'Q1 - 17.4% (Mar 2020 wick)', '#ffaa00'),
-    ('Wick_Aug15', 'Q1 - 22.6% (Aug 2015 wick)', '#ff8000'),
-    ('Wick_Aug10', 'Q1 - 34.6% (Aug 2010 wick)', '#cc5200')
-]
-for col, label, color in wicks:
-    fig.add_trace(go.Scatter(x=plot_df['Date'], y=plot_df[col], name=label, line=dict(color=color, width=1, dash='dash')))
-
-# Preço do Bitcoin
-fig.add_trace(go.Scatter(x=plot_df['Date'], y=plot_df['Close'], name='Bitcoin Price', line=dict(color='#5c85d6', width=1.8)))
-
-fig.update_layout(
-    yaxis_type="log",
-    yaxis_title="Price ($)",
-    template="plotly_dark",
-    paper_bgcolor="#0b0e11",
-    plot_bgcolor="#0b0e11",
-    height=680,
-    hovermode="x unified",
-    legend=dict(orientation="h", yanchor="bottom", y=-0.25, xanchor="center", x=0.5),
-    yaxis=dict(gridcolor='#1e2229', tickprefix="$"),
-    xaxis=dict(gridcolor='#1e2229')
-)
-
-st.plotly_chart(fig, use_container_width=True)
+latest = df_
